@@ -1,7 +1,9 @@
 // PEPEC Part 4 故事复诵训练 — 交互 + 录音 + Route A 信息点评分 + 训练记录
-import { STORIES, CAT_EN } from './data/stories.js';
-import { asrEnv, loadASR, transcribe } from './lib/asr.js';
-import { toUnits, expandAbbr } from './lib/diff.js';
+import { STORIES, CAT_EN } from './data/stories.js?v=3';
+import { asrEnv, transcribe } from './lib/asr.js?v=3';
+import { toUnits, expandAbbr } from './lib/diff.js?v=3';
+
+const ASSET_V = '?v=3';   // 资源版本：改版递增，import 链与参考音统一带版本号防旧缓存
 
 const $ = (id) => document.getElementById(id);
 const ABBR = { fl: 'flight level', ils: 'i l s', vor: 'v o r', gps: 'g p s' };
@@ -19,6 +21,11 @@ const progress = loadProgress();
 
 /* ---------------- 篇目选择 ---------------- */
 let idx = 0;
+let gen = 0;              // 篇目代次：异步识别完成时校验，防结果串篇
+let starting = false;     // getUserMedia 进行中，防连点开两路流
+let recording = false;
+let asrRunning = false;
+const busy = () => starting || recording || asrRunning;
 function shortTitle(story) { return story.title.replace(/^Story \d+ · /, ''); }
 
 $('picker').innerHTML = STORIES.map((s, i) =>
@@ -29,6 +36,11 @@ $('picker').addEventListener('click', (e) => {
 });
 
 function selectStory(i) {
+  if (busy()) {   // 录音/识别中禁止切篇（与 pepec900 一致），防分数记到新篇
+    $('recState').textContent = recording || starting
+      ? '录音中不能切篇，请先停止录音' : '识别中不能切篇，请等识别完成';
+    return;
+  }
   idx = i;
   progress.lastIdx = i;
   saveProgress(progress);
@@ -38,9 +50,10 @@ function selectStory(i) {
 
 /* ---------------- 渲染当前篇 ---------------- */
 function renderStory() {
+  gen++;            // 切篇/重来即作废上一代异步结果
   const s = STORIES[idx];
   $('storyTitle').textContent = `— ${s.title}`;
-  $('refAudio').src = s.audio + '?v=2';
+  $('refAudio').src = s.audio + ASSET_V;
   $('origText').textContent = s.text;
   $('zhText').textContent = s.zh;
   $('spokenText').textContent = s.spoken;
@@ -49,6 +62,8 @@ function renderStory() {
   $('asrProgress').textContent = '';
   $('selfResult').innerHTML = '';
   $('recState').textContent = '未录音';
+  $('btnRec').textContent = '● 开始录音';
+  $('btnRec').disabled = false;
   $('btnPlayMine').disabled = true;
   $('btnAsr').disabled = true;
   recBlob = null; recDur = 0;
@@ -71,40 +86,85 @@ if (!env.ok) {
 }
 
 /* ---------------- 录音 ---------------- */
-let rec = null, recChunks = [], recBlob = null, recDur = 0;
-let recTimer = null, recStart = 0, stream = null;
+let rec = null, recBlob = null, recDur = 0;
+
+function cleanupStream(stream) {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+}
 
 $('btnRec').onclick = async () => {
-  if (rec && rec.state === 'recording') { rec.stop(); return; }
+  if (recording && rec) { rec.stop(); return; }
+  if (starting || asrRunning) return;      // 连点/识别中不重复开流
+  starting = true;
+  $('btnRec').disabled = true;
+  $('btnRec').textContent = '申请麦克风…';
+  let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch (e) {
+    starting = false;
+    $('btnRec').disabled = false;
+    $('btnRec').textContent = '● 开始录音';
     $('recState').textContent = '无法访问麦克风：' + e.message;
     return;
   }
-  recChunks = []; recBlob = null;
-  rec = new MediaRecorder(stream);
-  rec.ondataavailable = (e) => { if (e.data.size) recChunks.push(e.data); };
-  rec.onstop = () => {
-    clearInterval(recTimer);
-    recDur = (Date.now() - recStart) / 1000;
-    recBlob = new Blob(recChunks, { type: rec.mimeType || 'audio/webm' });
-    stream.getTracks().forEach(t => t.stop());
+  // 本次录音的实例全部局部捕获：停止后立刻再录不会串上一段的数据
+  const chunks = [];
+  const myGen = gen;
+  const startAt = Date.now();
+  let recorder;
+  try {
+    try { recorder = new MediaRecorder(stream, { audioBitsPerSecond: 128000 }); }
+    catch { recorder = new MediaRecorder(stream); }
+  } catch (e) {
+    starting = false;
+    cleanupStream(stream);
+    $('btnRec').disabled = false;
     $('btnRec').textContent = '● 开始录音';
+    $('recState').textContent = '本机不支持录音：' + e.message;
+    return;
+  }
+  rec = recorder;
+  let timer = null;
+  const finish = (errMsg) => {
+    clearInterval(timer);
+    cleanupStream(stream);
+    if (rec === recorder) rec = null;
+    recording = false;
+    $('btnRec').disabled = false;
+    $('btnRec').textContent = '● 开始录音';
+    if (errMsg) { $('recState').textContent = errMsg; return; }
+    if (myGen !== gen) return;             // 已切篇（正常路径被 busy 拦截）：丢弃
+    recDur = (Date.now() - startAt) / 1000;
+    recBlob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
     $('recState').textContent = `已录 ${recDur.toFixed(1)} 秒（点「识别我说的」评分）`;
     $('btnPlayMine').disabled = false;
     $('btnAsr').disabled = !env.ok;
   };
-  rec.start();
-  recStart = Date.now();
+  recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  recorder.onstop = () => finish(null);
+  recorder.onerror = (e) => finish('录音出错：' + ((e.error && e.error.message) || '未知错误') + '，请重录');
+  try {
+    recorder.start();
+  } catch (e) {
+    starting = false;
+    finish('录音启动失败：' + e.message);
+    return;
+  }
+  starting = false;
+  recording = true;
+  recBlob = null; recDur = 0;
+  $('btnRec').disabled = false;
   $('btnRec').textContent = '■ 停止';
   $('btnAsr').disabled = true;
+  $('btnPlayMine').disabled = true;
   $('result').innerHTML = '';
-  $('recState').textContent = '录音中… 0 秒';
-  recTimer = setInterval(() => {
-    const s = (Date.now() - recStart) / 1000;
-    $('recState').textContent = `录音中… ${s.toFixed(0)} 秒`;
-    if (s >= 180) rec.stop();
+  $('asrProgress').textContent = '';
+  $('recState').textContent = '录音中… 0 秒（录音中不能切篇）';
+  timer = setInterval(() => {
+    const sec = (Date.now() - startAt) / 1000;
+    $('recState').textContent = `录音中… ${sec.toFixed(0)} 秒（上限 180 秒）`;
+    if (sec >= 180 && recorder.state === 'recording') recorder.stop();
   }, 500);
 };
 
@@ -114,16 +174,35 @@ $('btnPlayMine').onclick = () => {
 };
 
 /* ---------------- 录音 → 16kHz Float32 ---------------- */
+// 用 OfflineAudioContext 重采样（浏览器内置抗混叠低通），不用抽点降采样
 async function blobToSamples(blob) {
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
-  const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
-  const ch = buf.getChannelData(0);
+  let buf;
+  try {
+    buf = await ctx.decodeAudioData(await blob.arrayBuffer());
+  } finally { ctx.close(); }
   const target = 16000;
-  if (buf.sampleRate === target) { ctx.close(); return new Float32Array(ch); }
+  if (buf.sampleRate === target && buf.numberOfChannels === 1)
+    return new Float32Array(buf.getChannelData(0));
+  const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (OfflineCtx) {
+    const len = Math.max(1, Math.ceil(buf.duration * target));
+    const off = new OfflineCtx(1, len, target);   // 单声道输出自动混音
+    const src = off.createBufferSource();
+    src.buffer = buf;
+    src.connect(off.destination);
+    src.start();
+    const rendered = await off.startRendering();
+    return new Float32Array(rendered.getChannelData(0));
+  }
+  // 兜底（极老浏览器）：线性插值，仍好于抽点
+  const ch = buf.getChannelData(0);
   const ratio = buf.sampleRate / target;
   const out = new Float32Array(Math.floor(ch.length / ratio));
-  for (let i = 0; i < out.length; i++) out[i] = ch[Math.floor(i * ratio)];
-  ctx.close();
+  for (let i = 0; i < out.length; i++) {
+    const pos = i * ratio, j = Math.floor(pos), f = pos - j;
+    out[i] = ch[j] * (1 - f) + (ch[j + 1] || ch[j]) * f;
+  }
   return out;
 }
 
@@ -232,8 +311,8 @@ function countWords(text) {
   return String(text || '').trim().split(/\s+/).filter(Boolean).length;
 }
 
-function scoreAll(hypText) {
-  const s = STORIES[idx];
+function scoreAll(hypText, storyIdx = idx, dur = recDur) {
+  const s = STORIES[storyIdx];
   const tUnits = matchUnits(hypText);
   const tCompact = compact(tUnits);
   const tNums = numCandidates(hypText);
@@ -254,7 +333,7 @@ function scoreAll(hypText) {
   }
   const probes = findProbes(hypText, s.probes);
   const words = countWords(hypText);
-  const wpm = recDur > 0 ? Math.round(words / (recDur / 60)) : 0;
+  const wpm = dur > 0 ? Math.round(words / (dur / 60)) : 0;
   const [lo, hi] = s.refWpm;
   const flu = wpm >= lo && wpm <= hi ? 1 : 0.5;
   const cov = wAll ? wHit / wAll : 0;
@@ -266,30 +345,52 @@ function scoreAll(hypText) {
 
 /* ---------------- 识别 + 结果渲染 ---------------- */
 $('btnAsr').onclick = async () => {
-  if (!recBlob) return;
+  if (!recBlob || asrRunning || recording || starting) return;
+  // 捕获本次识别的篇目/录音/代次：完成时校验，过期结果丢弃不串篇
+  const myGen = gen, storyIdx = idx, blob = recBlob, dur = recDur;
+  asrRunning = true;
   $('btnAsr').disabled = true;
+  $('btnRec').disabled = true;
+  $('btnReset').disabled = true;
   $('asrProgress').textContent = '准备中…';
   try {
-    const samples = await blobToSamples(recBlob);
+    const samples = await blobToSamples(blob);
+    const files = new Map();   // 下载进度按文件聚合，避免逐文件百分比跳动
+    let shownPct = -1;
     const hyp = await transcribe(samples, (p) => {
-      if (p && p.status === 'progress') {
-        $('asrProgress').textContent = `模型加载 ${p.progress || 0}%`;
-      } else if (p && p.status === 'running') {
-        $('asrProgress').textContent = '识别中…（手机约 1–3 分钟，请勿锁屏）';
+      if (!p || myGen !== gen) return;
+      if (p.status === 'progress' && p.total) {
+        files.set(p.file || 'model', [p.loaded, p.total]);
+        let loaded = 0, total = 0;
+        for (const [l, t] of files.values()) { loaded += l; total += t; }
+        const pct = total ? Math.round(loaded / total * 100) : 0;
+        if (pct !== shownPct) {
+          shownPct = pct;
+          $('asrProgress').textContent = `下载识别模型 ${pct}%（约 43MB，仅首次，建议 Wi-Fi）`;
+        }
+      } else if (p.status === 'chunk') {
+        $('asrProgress').textContent =
+          `识别中… 第 ${Math.min(p.done, p.total)}/${p.total} 段（耗时约与录音时长同量级，请勿锁屏/切篇）`;
       }
     });
+    if (myGen !== gen) return;             // 识别期间已切篇/重来：丢弃
     $('asrProgress').textContent = '识别完成';
-    const r = scoreAll(hyp);
-    renderResult(r, hyp);
-    recordScore(r.total);
+    const r = scoreAll(hyp, storyIdx, dur);
+    renderResult(r, hyp, dur);
+    recordScore(r.total, storyIdx);
   } catch (e) {
-    $('asrProgress').textContent = '识别失败：' + e.message;
+    if (myGen === gen) $('asrProgress').textContent = '识别失败：' + e.message;
   } finally {
-    $('btnAsr').disabled = false;
+    asrRunning = false;
+    if (myGen === gen) {
+      $('btnAsr').disabled = !recBlob || !env.ok;
+      $('btnRec').disabled = false;
+      $('btnReset').disabled = false;
+    }
   }
 };
 
-function renderResult(r, hyp) {
+function renderResult(r, hyp, dur = recDur) {
   const covPct = Math.round(r.cov * 100);
   const cls = r.total >= 80 ? 'good' : r.total >= 60 ? 'mid' : 'bad';
   let html = `<div class="score ${cls}">
@@ -297,7 +398,7 @@ function renderResult(r, hyp) {
     <div class="detail">
       信息点覆盖 <b>${covPct}%</b>（${r.wHit}/${r.wAll} 权重）
       · 数字 <b>${r.numOk}/${r.numAll}</b>
-      · 语速 <b>${r.wpm}</b> 词/分（${recDur.toFixed(0)} 秒 / ${r.words} 词）
+      · 语速 <b>${r.wpm}</b> 词/分（${dur.toFixed(0)} 秒 / ${r.words} 词）
       ${r.probes.length ? `· <b class="bad">疑似串题 ${r.probes.length} 处</b>` : ''}
     </div></div>`;
   html += '<table class="units"><tr><th>信息点</th><th>类别</th><th>结果</th></tr>';
@@ -334,14 +435,14 @@ $('btnSelf').onclick = () => {
 };
 
 /* ---------------- 训练记录 ---------------- */
-function recordScore(total) {
-  const key = String(STORIES[idx].id);
+function recordScore(total, storyIdx = idx) {
+  const key = String(STORIES[storyIdx].id);
   const st = progress.perStory[key] || { count: 0, best: 0 };
   st.count++;
   st.best = Math.max(st.best, total);
   st.last = total;
   progress.perStory[key] = st;
-  const wid = STORIES[idx].id;
+  const wid = STORIES[storyIdx].id;
   if (total < 70 && !progress.wrongBook.includes(wid)) progress.wrongBook.push(wid);
   if (total >= 85) progress.wrongBook = progress.wrongBook.filter(x => x !== wid);
   saveProgress(progress);
@@ -379,7 +480,7 @@ $('btnClear').onclick = () => {
   renderStats();
 };
 
-$('btnReset').onclick = () => renderStory();
+$('btnReset').onclick = () => { if (!busy()) renderStory(); };
 
 /* ---------------- 启动 ---------------- */
 (function init() {
