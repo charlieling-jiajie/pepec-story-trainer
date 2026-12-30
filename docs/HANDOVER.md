@@ -60,4 +60,11 @@ PEPEC_故事复述题目_中英对照.docx（20 篇原文）
 
 ## 版本号机制
 
-页面与静态资源带 `?v=N`；改了 app.js/data 后把 index.html 里的 `?v` 与 app.js 里 `?v=2`（音频）加一，避免浏览器旧缓存。
+页面与静态资源带 `?v=N`（v1.1 起为 ?v=3，index/styles/app.js/import 链 stories.js·asr.js·diff.js·transformers.min.js/参考音统一）；改版时全部加一，避免浏览器旧缓存。
+
+## v1.1 变更（2026-12-30）
+
+- 长录音分块：transcribe 传 chunk_length_s:30 / stride_length_s:5（bundled transformers.js 2.17.2 支持；不传时 >30 秒音频被特征提取截到 30 秒）。max_new_tokens 按每块时长限制。待真机录 90 秒验证后半段转写。
+- 录音 starting 锁 + 实例局部捕获；gen token 防串篇，录音/识别中禁止切篇。
+- ASR 预处理移植 pepec900 v2.1（80Hz 高通/静音裁剪留 150ms/RMS 归一）；降采样改 OfflineAudioContext。
+- 评分校准（重复命中/数字子串/空转写保底）明确留 v1.2，v1.1 未动评分逻辑。
